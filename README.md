@@ -2,7 +2,7 @@
 
 A Hubitat Elevation app that watches battery levels on your devices and alerts you when they run low, through Hubitat notification devices and/or Twilio SMS.
 
-**Current version:** 1.4.0 (2026-12-19)
+**Current version:** 1.5.0 (2026-12-19)
 
 ## Features
 
@@ -15,7 +15,7 @@ A Hubitat Elevation app that watches battery levels on your devices and alerts y
   - *How long*: stop after N alerts per device or after a set time
   - *How many*: overall cap per hour/day/week, for all messages or Twilio SMS only
 - **Custom messages**: every message is editable, including single-device alerts, multi-device lists, reminders, recovered/offline lists, summaries, limit notices and the test label. Placeholders: `%device%`, `%level%`, `%threshold%`, `%hub%`, `%time%`, `%app%`, plus `%count%`, `%hours%`, `%ago%`, `%max%`, `%period%`, `%until%` where they apply. `\n` gives a line break. You can also add extra text to every alert or send a one-off message
-- **Status page**: every device sorted by battery level and colour-coded, with last report and last activity
+- **Device Status list** on the main page: every device with battery level and bar, status (OK, Low, Critical, Offline), alert history and next reminder, last report and last activity; plus Refresh and Poll now buttons
 - **Twilio SMS**: From number or Messaging Service SID, multiple recipients, long messages split automatically
 
 ## Installation
@@ -45,6 +45,7 @@ Battery-powered Zigbee/Z-Wave sensors sleep and usually won't answer a refresh u
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.5.0 | 2026-12-19 | Device Status list on the main page with status, alert history and next reminder; Refresh and Poll now buttons |
 | 1.4.0 | 2026-12-19 | Every message customizable (lists, reminders, recovered/offline, summaries, limit notices, test label); `\n` line breaks |
 | 1.3.2 | 2026-12-19 | Separate hub-name setting for Twilio texts (off by default) |
 | 1.3.1 | 2026-12-19 | Fix "unexpected token: >" compile error on Hubitat |

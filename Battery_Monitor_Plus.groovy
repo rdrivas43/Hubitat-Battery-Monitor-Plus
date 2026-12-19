@@ -18,6 +18,8 @@
  *  ----------------------------------------------------------------------------
  *  Version history
  *  ----------------------------------------------------------------------------
+ *  1.5.0  2026-12-19  Device Status list on the main page (battery bar, status, offline flag,
+ *                     alert history and next reminder), Refresh and Poll now buttons.
  *  1.4.0  2026-12-19  Every message is now customizable (lists, reminders, recovered/offline,
  *                     summaries, limit notices, test label); \\n for line breaks.
  *  1.3.2  2026-12-19  Separate hub-name setting for Twilio texts (off by default).
@@ -34,7 +36,7 @@
 
 import groovy.transform.Field
 
-@Field static final String  APP_VERSION = "1.4.0"
+@Field static final String  APP_VERSION = "1.5.0"
 @Field static final String  APP_DATE    = "2026-12-19"
 @Field static final Integer RECOVERY_MARGIN = 5          // % above threshold before a device counts as recovered
 @Field static final Integer SMS_CHUNK = 1500             // Twilio Body max is 1600 chars
@@ -79,6 +81,17 @@ def mainPage() {
             input "appName", "text", title: "Name this app", defaultValue: DEFAULT_NAME, required: false, submitOnChange: true
         }
 
+        if (batteryDevices) {
+            section("<b>Device Status</b>", hideable: true, hidden: (showStatusOnMain == false)) {
+                paragraph buildStatusTable()
+                input "btnRefreshList", "button", title: "Refresh list", width: 4
+                input "btnPollNow", "button", title: "Poll devices now", width: 4
+                if (state.lastPoll) paragraph "<small>Last poll sent: ${fmtDate(new Date(state.lastPoll as Long))} — " +
+                                              "click Refresh list after a few seconds to see new values.</small>"
+                input "showStatusOnMain", "bool", title: "Keep this list expanded when the app opens", defaultValue: true, submitOnChange: true
+            }
+        }
+
         section("<b>Devices & Thresholds</b>") {
             input "batteryDevices", "capability.battery", title: "Battery devices to monitor",
                   multiple: true, required: true, submitOnChange: true
@@ -90,8 +103,8 @@ def mainPage() {
             input "staleHours", "number", title: "Flag devices with no activity in N hours (0 = off)",
                   range: "0..2160", defaultValue: 0, required: false
             if (batteryDevices) {
-                href "statusPage", title: "View battery status",
-                     description: "${batteryDevices.size()} devices monitored — tap to see levels"
+                href "statusPage", title: "Open device status in its own page",
+                     description: "${batteryDevices.size()} devices monitored"
             }
         }
 
@@ -391,6 +404,12 @@ def appButtonHandler(String btn) {
             String sName = sample?.displayName ?: "Test Device"
             Integer sLevel = sample ? (toLevel(sample.currentValue("battery")) ?: 15) : 15
             notify(tpl("testPrefixTemplate", "testPrefix") + renderAlert("low", sName, sLevel), true, true)
+            break
+        case "btnRefreshList":
+            break                                   // the button press reloads the page with current values
+        case "btnPollNow":
+            pollDevices()
+            state.lastPoll = now()
             break
         case "btnSendCustom":
             if (customMessage?.trim()) {
@@ -904,34 +923,77 @@ private String twilioConfigWarning() {
 private String buildStatusTable() {
     if (!batteryDevices) return "No devices selected."
     Integer thr = (threshold ?: 25) as Integer
-    List rows = batteryDevices.collect { d ->
-        [dev: d, level: toLevel(d.currentValue("battery"))]
-    }.sort { it.level == null ? 999 : it.level }
+    Integer sh  = (staleHours ?: 0) as Integer
+    TimeZone tz = location.timeZone ?: TimeZone.getDefault()
 
-    String th = "style='text-align:left;padding:4px 8px;border-bottom:1px solid #ccc'"
-    String td = "style='padding:4px 8px;border-bottom:1px solid #eee'"
+    List rows = batteryDevices.collect { d ->
+        Integer lvl = toLevel(d.currentValue("battery"))
+        Date last = lastSeen(d)
+        boolean offline = sh > 0 && (last == null || (now() - last.time) > sh * 3600000L)
+        String status; Integer rank
+        if (lvl == null)            { status = "Unknown";  rank = 1 }
+        else if (isCritical(lvl))   { status = "Critical"; rank = 0 }
+        else if (lvl <= thr)        { status = "Low";      rank = 0 }
+        else                        { status = "OK";       rank = 3 }
+        if (offline && rank > 2) rank = 2
+        [dev: d, level: lvl, status: status, offline: offline, rank: rank, last: last]
+    }.sort { a, b -> a.rank <=> b.rank ?: ((a.level ?: 999) <=> (b.level ?: 999)) ?: a.dev.displayName <=> b.dev.displayName }
+
+    Map statusColor = ["Critical": "#922b21", "Low": "#c0392b", "OK": "#1e8449", "Unknown": "#888"]
+    String th = "style='text-align:left;padding:4px 8px;border-bottom:1px solid #ccc;white-space:nowrap'"
+    String td = "style='padding:4px 8px;border-bottom:1px solid #eee;vertical-align:top'"
     StringBuilder sb = new StringBuilder()
-    sb << "<table style='border-collapse:collapse;width:100%'>"
-    sb << "<tr><th ${th}>Device</th><th ${th}>Battery</th><th ${th}>Battery reported</th><th ${th}>Last activity</th><th ${th}>Pollable</th></tr>"
+    sb << "<div style='overflow-x:auto'><table style='border-collapse:collapse;width:100%;font-size:14px'>"
+    sb << "<tr><th ${th}>Device</th><th ${th}>Battery</th><th ${th}>Status</th><th ${th}>Alerts</th>" +
+          "<th ${th}>Battery reported</th><th ${th}>Last activity</th><th ${th}>Pollable</th></tr>"
+
     rows.each { r ->
         def d = r.dev
+        String id = d.id.toString()
         Integer lvl = r.level
         String color = lvl == null ? "#888" : (lvl <= thr ? "#c0392b" : (lvl <= thr + 10 ? "#d68910" : "#1e8449"))
-        String lvlTxt = lvl == null ? "—" : "${lvl}%"
+        String bar = lvl == null ? "" :
+            "<div style='width:60px;height:6px;background:#eee;border-radius:3px;margin-top:3px'>" +
+            "<div style='width:${Math.max(0, Math.min(100, lvl)) * 0.6}px;height:6px;background:${color};border-radius:3px'></div></div>"
+
+        String statusHtml = "<b style='color:${statusColor[r.status]}'>${r.status}</b>"
+        if (r.offline) statusHtml += " <span style='color:#7d3c98'>· Offline</span>"
+
+        // Alert history for this device
+        String alerts = "—"
+        Long lastAlert = state.alerted?.get(id) as Long
+        if (lastAlert) {
+            Integer cnt = (state.alertCount?.get(id) ?: 1) as Integer
+            alerts = "${cnt} sent, last ${new Date(lastAlert).format('MMM d h:mm a', tz)}"
+            if (repeatsExhausted(id)) alerts += "<br><small>Reminders stopped</small>"
+            else if (repeatIntervalMs() > 0) {
+                Long nextAt = lastAlert + repeatIntervalMs()
+                alerts += "<br><small>Next reminder ${nextAt <= now() ? 'due now' : new Date(nextAt).format('MMM d h:mm a', tz)}</small>"
+            }
+        } else if (lvl != null && lvl <= thr) {
+            alerts = "<small>Not alerted yet (outside alert window or limit)</small>"
+        }
+
         Date batDate = d.currentState("battery")?.date
-        Date act = null
-        try { act = d.getLastActivity() } catch (ignored) {}
         sb << "<tr>"
         sb << "<td ${td}><a href='/device/edit/${d.id}' target='_blank'>${d.displayName}</a></td>"
-        sb << "<td ${td}><b style='color:${color}'>${lvlTxt}</b></td>"
+        sb << "<td ${td}><b style='color:${color}'>${lvl == null ? '—' : "${lvl}%"}</b>${bar}</td>"
+        sb << "<td ${td}>${statusHtml}</td>"
+        sb << "<td ${td}>${alerts}</td>"
         sb << "<td ${td}>${batDate ? fmtDate(batDate) : '—'}</td>"
-        sb << "<td ${td}>${act ? fmtDate(act) : '—'}</td>"
+        sb << "<td ${td}>${r.last ? fmtDate(r.last) : '—'}</td>"
         sb << "<td ${td}>${d.hasCommand('refresh') ? 'Yes' : 'No'}</td>"
         sb << "</tr>"
     }
-    sb << "</table>"
-    Integer lowCount = rows.count { it.level != null && it.level <= thr }
-    sb << "<p><small>${lowCount} of ${rows.size()} at or below ${thr}%.</small></p>"
+    sb << "</table></div>"
+
+    Integer lowCount  = rows.count { it.status in ["Low", "Critical"] }
+    Integer critCount = rows.count { it.status == "Critical" }
+    Integer offCount  = rows.count { it.offline }
+    List<String> summary = ["${rows.size()} devices", "${lowCount} low"]
+    if (criticalThreshold != null) summary << "${critCount} critical"
+    if (sh > 0) summary << "${offCount} offline"
+    sb << "<p><small>${summary.join(' · ')} · threshold ${thr}% · updated ${new Date().format('h:mm:ss a', tz)}</small></p>"
     return sb.toString()
 }
 
