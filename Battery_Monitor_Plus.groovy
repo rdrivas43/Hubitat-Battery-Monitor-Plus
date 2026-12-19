@@ -18,6 +18,8 @@
  *  ----------------------------------------------------------------------------
  *  Version history
  *  ----------------------------------------------------------------------------
+ *  1.4.0  2026-12-19  Every message is now customizable (lists, reminders, recovered/offline,
+ *                     summaries, limit notices, test label); \\n for line breaks.
  *  1.3.2  2026-12-19  Separate hub-name setting for Twilio texts (off by default).
  *  1.3.1  2026-12-19  Fix "unexpected token: >" compile error on Hubitat (cast precedence).
  *  1.3.0  2026-12-19  Overall message cap per hour/day/week (all messages or SMS only),
@@ -32,11 +34,24 @@
 
 import groovy.transform.Field
 
-@Field static final String  APP_VERSION = "1.3.2"
+@Field static final String  APP_VERSION = "1.4.0"
 @Field static final String  APP_DATE    = "2026-12-19"
 @Field static final Integer RECOVERY_MARGIN = 5          // % above threshold before a device counts as recovered
 @Field static final Integer SMS_CHUNK = 1500             // Twilio Body max is 1600 chars
 @Field static final String  DEFAULT_NAME = "Battery Monitor Plus"
+@Field static final Map T_DEFAULTS = [
+    listHeader     : "Low batteries (%count%):",
+    listLine       : "• %device%: %level%",
+    reminder       : "Reminder — ",
+    recoveredHeader: "Recovered:",
+    recoveredLine  : "• %device%: %level%",
+    staleHeader    : "No activity in %hours%h (%count%):",
+    staleLine      : "• %device% (last %ago%)",
+    allOk          : "All %count% devices are above %threshold%.",
+    limit          : "Message limit reached (%max% per %period%). Further alerts are paused until %until%.",
+    smsLimit       : "SMS limit reached (%max% per %period%). Texts paused until %until%; app notifications continue.",
+    testPrefix     : "TEST — "
+]
 
 definition(
     name: "Battery Monitor Plus",
@@ -183,7 +198,29 @@ def mainPage() {
                   description: "e.g. Spare batteries are in the hall closet", required: false, rows: 2
             paragraph "<small>Placeholders: <code>%device%</code> device name · <code>%level%</code> battery level (e.g. 18%) · " +
                       "<code>%threshold%</code> your threshold · <code>%hub%</code> hub name · <code>%time%</code> current time · " +
-                      "<code>%app%</code> app name. Alerts covering several devices at once use a list, followed by your extra text.</small>"
+                      "<code>%app%</code> app name. Use <code>\\n</code> for a line break. Clear a box to go back to the default.</small>"
+            input "showMoreTemplates", "bool", title: "Customize all other messages (lists, reminders, summaries, notices)",
+                  defaultValue: false, submitOnChange: true
+            if (showMoreTemplates) {
+                paragraph "<b>When several devices are in one message</b>"
+                input "listHeaderTemplate", "text", title: "List heading", defaultValue: T_DEFAULTS.listHeader, required: false
+                input "listLineTemplate", "text", title: "Each device line", defaultValue: T_DEFAULTS.listLine, required: false
+                input "reminderTemplate", "text", title: "Reminder prefix (added in front of repeat reminders)",
+                      defaultValue: T_DEFAULTS.reminder, required: false
+                paragraph "<b>Recovered and offline devices</b>"
+                input "recoveredHeaderTemplate", "text", title: "Recovered heading", defaultValue: T_DEFAULTS.recoveredHeader, required: false
+                input "recoveredLineTemplate", "text", title: "Recovered device line", defaultValue: T_DEFAULTS.recoveredLine, required: false
+                input "staleHeaderTemplate", "text", title: "Offline heading", defaultValue: T_DEFAULTS.staleHeader, required: false
+                input "staleLineTemplate", "text", title: "Offline device line", defaultValue: T_DEFAULTS.staleLine, required: false
+                paragraph "<b>Summaries and notices</b>"
+                input "allOkTemplate", "text", title: "Summary when nothing is low", defaultValue: T_DEFAULTS.allOk, required: false
+                input "limitTemplate", "text", title: "Message limit reached notice", defaultValue: T_DEFAULTS.limit, required: false
+                input "smsLimitTemplate", "text", title: "SMS limit reached notice (texts only)", defaultValue: T_DEFAULTS.smsLimit, required: false
+                input "testPrefixTemplate", "text", title: "Test notification label", defaultValue: T_DEFAULTS.testPrefix, required: false
+                paragraph "<small>Extra placeholders here: <code>%count%</code> number of devices · <code>%hours%</code> offline hours setting · " +
+                          "<code>%ago%</code> time since last activity · <code>%max%</code> message limit · <code>%period%</code> hour/day/week · " +
+                          "<code>%until%</code> when alerts resume. Critical/final-reminder tags are added after each device line.</small>"
+            }
             input "customMessage", "text", title: "One-off message to send now", required: false
             input "btnSendCustom", "button", title: "Send this message"
         }
@@ -324,7 +361,7 @@ def batteryHandler(evt) {
         clearAlerted(id)
         if (notifyRecovery != false) {
             if (canAlertNow(false)) notify(renderAlert("recovery", dev.displayName, level))
-            else if (outsideWindow != "drop") addPendingRecovery("• ${dev.displayName}: ${level}%")
+            else if (outsideWindow != "drop") addPendingRecovery(tpl("recoveredLineTemplate", "recoveredLine", dev.displayName, level))
         }
         scheduleNextRepeat()
     }
@@ -353,7 +390,7 @@ def appButtonHandler(String btn) {
             def sample = batteryDevices ? batteryDevices.min { toLevel(it.currentValue("battery")) ?: 999 } : null
             String sName = sample?.displayName ?: "Test Device"
             Integer sLevel = sample ? (toLevel(sample.currentValue("battery")) ?: 15) : 15
-            notify("TEST — " + renderAlert("low", sName, sLevel), true, true)
+            notify(tpl("testPrefixTemplate", "testPrefix") + renderAlert("low", sName, sLevel), true, true)
             break
         case "btnSendCustom":
             if (customMessage?.trim()) {
@@ -429,7 +466,7 @@ def evaluateAll(data = null) {
             } else if (isRecovered(id, lvl)) {
                 clearAlerted(id)
                 if (notifyRecovery != false) {
-                    String line = "• ${d.displayName}: ${lvl}%"
+                    String line = tpl("recoveredLineTemplate", "recoveredLine", d.displayName, lvl)
                     if (okNormal) recovered << line
                     else if (outsideWindow != "drop") addPendingRecovery(line)
                 }
@@ -466,33 +503,34 @@ def evaluateAll(data = null) {
     if (manual || (sendSummary && !quiet && okNormal)) {
         // Full report
         if (lowAll) {
-            lines << "Low batteries (${lowAll.size()}):"
-            lowAll.each { lines << "• ${it.name}: ${it.level}%" }
+            lines << tpl("listHeaderTemplate", "listHeader", null, null, [count: lowAll.size()])
+            lowAll.each { lines << tpl("listLineTemplate", "listLine", it.name, it.level) }
         } else {
-            lines << "All ${batteryDevices?.size() ?: 0} devices are above ${threshold}%."
+            lines << tpl("allOkTemplate", "allOk", null, null, [count: batteryDevices?.size() ?: 0])
         }
         if (staleAll) {
-            lines << "No activity in ${staleHours}h (${staleAll.size()}):"
-            staleAll.each { lines << "• ${it.name} (last ${it.ago})" }
+            lines << tpl("staleHeaderTemplate", "staleHeader", null, null, [count: staleAll.size(), hours: staleHours])
+            staleAll.each { lines << tpl("staleLineTemplate", "staleLine", it.name, null, [ago: it.ago]) }
         }
     } else {
         // Only what's new / due
         if (lowDue.size() == 1) {
             def one = lowDue[0]
-            lines << (data?.repeat ? "Reminder — " : "") +
+            lines << (data?.repeat ? tpl("reminderTemplate", "reminder") : "") +
                      renderAlert(isCritical(one.level) ? "critical" : "low", one.name, one.level) +
                      (one.suffix?.replace("CRITICAL, ", "")?.replace(" (CRITICAL)", "") ?: "")
         } else if (lowDue) {
-            lines << (data?.repeat ? "Reminder — low batteries (${lowDue.size()}):" : "Low batteries (${lowDue.size()}):")
-            lowDue.each { lines << "• ${it.name}: ${it.level}%${it.suffix}" }
+            lines << (data?.repeat ? tpl("reminderTemplate", "reminder") : "") +
+                     tpl("listHeaderTemplate", "listHeader", null, null, [count: lowDue.size()])
+            lowDue.each { lines << tpl("listLineTemplate", "listLine", it.name, it.level) + it.suffix }
         }
         if (staleNew) {
-            lines << "No activity in ${staleHours}h:"
-            staleNew.each { lines << "• ${it.name} (last ${it.ago})" }
+            lines << tpl("staleHeaderTemplate", "staleHeader", null, null, [count: staleNew.size(), hours: staleHours])
+            staleNew.each { lines << tpl("staleLineTemplate", "staleLine", it.name, null, [ago: it.ago]) }
         }
     }
     if (recovered) {
-        lines << "Recovered:"
+        lines << tpl("recoveredHeaderTemplate", "recoveredHeader", null, null, [count: recovered.size()])
         lines.addAll(recovered)
     }
 
@@ -632,7 +670,7 @@ private void handleQuotaHit() {
     String until = new Date(now() + secs * 1000L).format("MMM d h:mm a", location.timeZone ?: TimeZone.getDefault())
     log.warn "Message limit reached (${maxMessages} per ${maxMessagesPeriod ?: 'day'}); alerts paused until ${until}"
     if (limitNotice != false) {
-        notify("Message limit reached (${maxMessages} per ${maxMessagesPeriod ?: 'day'}). Further alerts are paused until ${until}.", false, true)
+        notify(tpl("limitTemplate", "limit", null, null, [max: maxMessages, period: maxMessagesPeriod ?: "day", until: until]), false, true)
     }
 }
 
@@ -743,9 +781,19 @@ private String renderAlert(String kind, String deviceName, Integer level) {
     return renderTemplate(tmpl, deviceName, level)
 }
 
-private String renderTemplate(String tmpl, String deviceName, Integer level) {
+// Renders one of the configurable templates by key, falling back to its default
+private String tpl(String settingName, String defaultKey, String deviceName = null, Integer level = null, Map extra = [:]) {
+    String t = settings[settingName]
+    if (t == null || t.toString().trim() == "") t = T_DEFAULTS[defaultKey]
+    return renderTemplate(t.toString(), deviceName, level, extra)
+}
+
+private String renderTemplate(String tmpl, String deviceName, Integer level, Map extra = [:]) {
     TimeZone tz = location.timeZone ?: TimeZone.getDefault()
-    return tmpl
+    String out = tmpl
+    extra?.each { k, v -> out = out.replace("%${k}%", v != null ? v.toString() : "") }
+    return out
+        .replace("\\n", "\n")
         .replace("%device%", deviceName ?: "")
         .replace("%level%", level != null ? "${level}%" : "")
         .replace("%threshold%", "${threshold ?: ''}%")
@@ -780,7 +828,7 @@ private void notify(String msg, boolean withFooter = true, boolean bypassLimit =
             log.warn "SMS limit reached; texts paused until ${until} (Hubitat notifications continue)"
             if (limitNotice != false) {
                 String prefix = (includeHubNameSms == true) ? "[${location.name}] " : ""
-                sendTwilio("${prefix}SMS limit reached (${maxMessages} per ${maxMessagesPeriod ?: 'day'}). Texts paused until ${until}; app notifications continue.")
+                sendTwilio(prefix + tpl("smsLimitTemplate", "smsLimit", null, null, [max: maxMessages, period: maxMessagesPeriod ?: "day", until: until]))
             }
         } else {
             logDebug "SMS skipped (limit reached)"
