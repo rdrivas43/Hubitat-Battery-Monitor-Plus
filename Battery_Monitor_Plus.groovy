@@ -18,6 +18,7 @@
  *  ----------------------------------------------------------------------------
  *  Version history
  *  ----------------------------------------------------------------------------
+ *  1.3.1  2026-12-19  Fix "unexpected token: >" compile error on Hubitat (cast precedence).
  *  1.3.0  2026-12-19  Overall message cap per hour/day/week (all messages or SMS only),
  *                     optional "limit reached" notice, catch-up when the limit frees up.
  *  1.2.0  2026-12-19  Custom message templates with placeholders, extra text on every
@@ -30,7 +31,7 @@
 
 import groovy.transform.Field
 
-@Field static final String  APP_VERSION = "1.3.0"
+@Field static final String  APP_VERSION = "1.3.1"
 @Field static final String  APP_DATE    = "2026-12-19"
 @Field static final Integer RECOVERY_MARGIN = 5          // % above threshold before a device counts as recovered
 @Field static final Integer SMS_CHUNK = 1500             // Twilio Body max is 1600 chars
@@ -103,7 +104,7 @@ def mainPage() {
                   options: [["minutes": "Minutes"], ["hours": "Hours"], ["days": "Days"]],
                   defaultValue: "hours", required: true, width: 6, submitOnChange: true
 
-            if ((realertEvery ?: 0) as Integer > 0) {
+            if ((((realertEvery ?: 0) as Integer) > 0)) {
                 paragraph "<b>For how long</b> — when to stop repeating (the device stays flagged until it recovers)"
                 input "maxAlerts", "number", title: "Stop after this many alerts per device (0 = no limit)",
                       range: "0..1000", defaultValue: 0, required: false
@@ -120,7 +121,7 @@ def mainPage() {
             input "maxMessagesPeriod", "enum", title: "Per",
                   options: [["hour": "Hour"], ["day": "Day (24h)"], ["week": "Week"]],
                   defaultValue: "day", required: true, width: 6
-            if ((maxMessages ?: 0) as Integer > 0) {
+            if ((((maxMessages ?: 0) as Integer) > 0)) {
                 input "limitScope", "enum", title: "Limit applies to",
                       options: [["all": "All messages (alerts wait until the limit frees up)"],
                                 ["sms": "Twilio SMS only (Hubitat notifications keep going)"]],
@@ -692,8 +693,8 @@ private String describeTiming() {
     if (n > 0) {
         String r = "repeats every ${n} ${realertUnit ?: 'hours'} while low"
         List<String> stops = []
-        if ((maxAlerts ?: 0) as Integer > 0) stops << "up to ${maxAlerts} alerts"
-        if ((stopAfterValue ?: 0) as Integer > 0) stops << "for ${stopAfterValue} ${stopAfterUnit ?: 'days'}"
+        if ((((maxAlerts ?: 0) as Integer) > 0)) stops << "up to ${maxAlerts} alerts"
+        if ((((stopAfterValue ?: 0) as Integer) > 0)) stops << "for ${stopAfterValue} ${stopAfterUnit ?: 'days'}"
         parts << (stops ? "${r}, ${stops.join(' or ')}" : "${r}, until it recovers")
     } else {
         parts << "one alert per device until it recovers"
