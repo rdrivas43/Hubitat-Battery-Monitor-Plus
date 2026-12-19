@@ -18,6 +18,7 @@
  *  ----------------------------------------------------------------------------
  *  Version history
  *  ----------------------------------------------------------------------------
+ *  1.3.2  2026-12-19  Separate hub-name setting for Twilio texts (off by default).
  *  1.3.1  2026-12-19  Fix "unexpected token: >" compile error on Hubitat (cast precedence).
  *  1.3.0  2026-12-19  Overall message cap per hour/day/week (all messages or SMS only),
  *                     optional "limit reached" notice, catch-up when the limit frees up.
@@ -31,7 +32,7 @@
 
 import groovy.transform.Field
 
-@Field static final String  APP_VERSION = "1.3.1"
+@Field static final String  APP_VERSION = "1.3.2"
 @Field static final String  APP_DATE    = "2026-12-19"
 @Field static final Integer RECOVERY_MARGIN = 5          // % above threshold before a device counts as recovered
 @Field static final Integer SMS_CHUNK = 1500             // Twilio Body max is 1600 chars
@@ -164,7 +165,8 @@ def mainPage() {
         section("<b>Notifications</b>") {
             input "notifyDevices", "capability.notification", title: "Hubitat notification devices (Hubitat app, Pushover, etc.)",
                   multiple: true, required: false
-            input "includeHubName", "bool", title: "Prefix messages with the hub name (${location?.name})", defaultValue: true
+            input "includeHubName", "bool", title: "Prefix Hubitat notifications with the hub name (${location?.name})", defaultValue: true
+            input "includeHubNameSms", "bool", title: "Prefix Twilio text messages with the hub name", defaultValue: false
             input "restrictModes", "mode", title: "Only send notifications in these modes (blank = all)", multiple: true, required: false
         }
 
@@ -756,7 +758,8 @@ private String renderTemplate(String tmpl, String deviceName, Integer level) {
 // bypassLimit = true for test, one-off and limit-notice messages (not counted, never blocked)
 private void notify(String msg, boolean withFooter = true, boolean bypassLimit = false) {
     if (withFooter && customFooter?.trim()) msg = "${msg}\n${renderTemplate(customFooter.trim(), null, null)}"
-    String full = (includeHubName != false) ? "[${location.name}] ${msg}" : msg
+    String full = (includeHubName != false) ? "[${location.name}] ${msg}" : msg       // Hubitat notifications
+    String sms  = (includeHubNameSms == true) ? "[${location.name}] ${msg}" : msg       // Twilio texts
 
     notifyDevices?.each { d ->
         try { d.deviceNotification(full) } catch (e) { log.warn "Notification to ${d.displayName} failed: ${e.message}" }
@@ -765,10 +768,10 @@ private void notify(String msg, boolean withFooter = true, boolean bypassLimit =
 
     if (useTwilio) {
         if (bypassLimit || limitScope != "sms") {
-            sendTwilio(full)
+            sendTwilio(sms)
         } else if (quotaAvailable("smsLog")) {
             state.smsLimitNotified = false
-            sendTwilio(full)
+            sendTwilio(sms)
             recordSend("smsLog")
         } else if (!state.smsLimitNotified) {
             state.smsLimitNotified = true
@@ -776,7 +779,7 @@ private void notify(String msg, boolean withFooter = true, boolean bypassLimit =
             String until = new Date(now() + secs * 1000L).format("MMM d h:mm a", location.timeZone ?: TimeZone.getDefault())
             log.warn "SMS limit reached; texts paused until ${until} (Hubitat notifications continue)"
             if (limitNotice != false) {
-                String prefix = (includeHubName != false) ? "[${location.name}] " : ""
+                String prefix = (includeHubNameSms == true) ? "[${location.name}] " : ""
                 sendTwilio("${prefix}SMS limit reached (${maxMessages} per ${maxMessagesPeriod ?: 'day'}). Texts paused until ${until}; app notifications continue.")
             }
         } else {

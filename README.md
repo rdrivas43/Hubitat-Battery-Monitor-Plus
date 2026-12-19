@@ -2,7 +2,7 @@
 
 A Hubitat Elevation app that watches battery levels on your devices and alerts you when they run low, through Hubitat notification devices and/or Twilio SMS.
 
-**Current version:** 1.3.1 (2026-12-19)
+**Current version:** 1.3.2 (2026-12-19)
 
 ## Features
 
@@ -45,6 +45,7 @@ Battery-powered Zigbee/Z-Wave sensors sleep and usually won't answer a refresh u
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.3.2 | 2026-12-19 | Separate hub-name setting for Twilio texts (off by default) |
 | 1.3.1 | 2026-12-19 | Fix "unexpected token: >" compile error on Hubitat |
 | 1.3.0 | 2026-12-19 | Overall message cap per hour/day/week (all messages or SMS only), optional limit notice, catch-up when the limit frees up |
 | 1.2.0 | 2026-12-19 | Custom message templates, extra text on every alert, one-off message button; test notification uses templates |
