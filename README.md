@@ -1,0 +1,51 @@
+# Battery Monitor Plus for Hubitat
+
+A Hubitat Elevation app that watches battery levels on your devices and alerts you when they run low, through Hubitat notification devices and/or Twilio SMS.
+
+**Current version:** 1.3.0 (2026-12-19)
+
+## Features
+
+- **Low and critical thresholds**: alerts the moment a device reports a low battery
+- **Scheduled checks**: every 1–12 hours or daily at a set time, with optional polling (`refresh`) before each check
+- **Recovery and offline notices**: tells you when a battery is replaced, and flags devices with no activity in N hours
+- **Alert Timing**
+  - *When*: days of the week plus a From/Until window (overnight windows work); hold or skip alerts outside it
+  - *How often*: repeat every N minutes, hours or days while a device stays low
+  - *How long*: stop after N alerts per device or after a set time
+  - *How many*: overall cap per hour/day/week, for all messages or Twilio SMS only
+- **Custom messages**: templates with placeholders (`%device%`, `%level%`, `%threshold%`, `%hub%`, `%time%`, `%app%`), extra text on every alert, and a one-off message button
+- **Status page**: every device sorted by battery level and colour-coded, with last report and last activity
+- **Twilio SMS**: From number or Messaging Service SID, multiple recipients, long messages split automatically
+
+## Installation
+
+1. In Hubitat, go to **Apps Code**, click **+ New App**, then **Import** and paste:
+   ```
+   https://raw.githubusercontent.com/rdrivas43/Hubitat-Battery-Monitor-Plus/main/Battery_Monitor_Plus.groovy
+   ```
+   (or paste the contents of `Battery_Monitor_Plus.groovy`), then **Save**.
+2. Go to **Apps**, click **+ Add User App**, and choose **Battery Monitor Plus**.
+3. Pick your devices, set thresholds and timing, add notification devices and/or Twilio details, and click **Done**.
+4. Use **Send test notification** to confirm delivery.
+
+To update later, open the app code and click **Import** again. The URL is saved in the code.
+
+## Twilio notes
+
+- Phone numbers must be in E.164 format, e.g. `+16175551234`.
+- Trial accounts can only text numbers you've verified in Twilio.
+- US numbers may need A2P 10DLC registration, or carriers may block messages.
+
+## Polling note
+
+Battery-powered Zigbee/Z-Wave sensors sleep and usually won't answer a refresh until they next wake up. Polling mainly helps locks and other always-listening or cloud-connected devices.
+
+## Version history
+
+| Version | Date | Changes |
+|---|---|---|
+| 1.3.0 | 2026-12-19 | Overall message cap per hour/day/week (all messages or SMS only), optional limit notice, catch-up when the limit frees up |
+| 1.2.0 | 2026-12-19 | Custom message templates, extra text on every alert, one-off message button; test notification uses templates |
+| 1.1.0 | 2026-12-19 | Alert Timing: window (days/hours, hold or skip), repeat interval, stop after N alerts or a set duration |
+| 1.0.0 | 2026-12-19 | Initial release |
