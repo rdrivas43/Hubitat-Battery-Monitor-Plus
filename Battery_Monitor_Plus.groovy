@@ -18,6 +18,12 @@
  *  ----------------------------------------------------------------------------
  *  Version history
  *  ----------------------------------------------------------------------------
+ *  1.5.1  2026-12-21  Fixes: no more 60-second check loop when a device sits just above the
+ *                     threshold; single-threaded so simultaneous reports can't clash; limit
+ *                     notice sent once per period and only when an alert is held; offline
+ *                     checks run even with scheduled checks off; overnight windows with
+ *                     selected days; CRITICAL tag in summaries; devices with no reading are
+ *                     listed; settings warnings; plain punctuation in texts to save segments.
  *  1.5.0  2026-12-19  Device Status list on the main page (battery bar, status, offline flag,
  *                     alert history and next reminder), Refresh and Poll now buttons.
  *  1.4.0  2026-12-19  Every message is now customizable (lists, reminders, recovered/offline,
@@ -36,8 +42,8 @@
 
 import groovy.transform.Field
 
-@Field static final String  APP_VERSION = "1.5.0"
-@Field static final String  APP_DATE    = "2026-12-19"
+@Field static final String  APP_VERSION = "1.5.1"
+@Field static final String  APP_DATE    = "2026-12-21"
 @Field static final Integer RECOVERY_MARGIN = 5          // % above threshold before a device counts as recovered
 @Field static final Integer SMS_CHUNK = 1500             // Twilio Body max is 1600 chars
 @Field static final String  DEFAULT_NAME = "Battery Monitor Plus"
@@ -50,6 +56,7 @@ import groovy.transform.Field
     staleHeader    : "No activity in %hours%h (%count%):",
     staleLine      : "• %device% (last %ago%)",
     allOk          : "All %count% devices are above %threshold%.",
+    noReading      : "No battery reading (%count%): %list%",
     limit          : "Message limit reached (%max% per %period%). Further alerts are paused until %until%.",
     smsLimit       : "SMS limit reached (%max% per %period%). Texts paused until %until%; app notifications continue.",
     testPrefix     : "TEST — "
@@ -64,6 +71,7 @@ definition(
     iconUrl: "",
     iconX2Url: "",
     singleInstance: false,
+    singleThreaded: true,          // battery reports often arrive together; run them one at a time
     importUrl: "https://raw.githubusercontent.com/rdrivas43/Hubitat-Battery-Monitor-Plus/main/Battery_Monitor_Plus.groovy"
 )
 
@@ -96,12 +104,16 @@ def mainPage() {
             input "batteryDevices", "capability.battery", title: "Battery devices to monitor",
                   multiple: true, required: true, submitOnChange: true
             input "threshold", "number", title: "Low battery threshold (%)",
-                  range: "1..100", defaultValue: 25, required: true
+                  range: "1..100", defaultValue: 25, required: true, submitOnChange: true
             input "criticalThreshold", "number", title: "Critical threshold (%) — alerts again immediately when crossed (optional)",
-                  range: "0..100", required: false
+                  range: "0..100", required: false, submitOnChange: true
+            if (criticalThreshold != null && (criticalThreshold as Integer) >= lowThreshold()) {
+                paragraph warnHtml("The critical threshold should be lower than the low battery threshold.")
+            }
             input "notifyRecovery", "bool", title: "Notify when a device recovers (battery replaced)", defaultValue: true
             input "staleHours", "number", title: "Flag devices with no activity in N hours (0 = off)",
-                  range: "0..2160", defaultValue: 0, required: false
+                  range: "0..2160", defaultValue: 48, required: false
+            paragraph "<small>Recommended: some sensors stop reporting without ever showing a low battery.</small>"
             if (batteryDevices) {
                 href "statusPage", title: "Open device status in its own page",
                      description: "${batteryDevices.size()} devices monitored"
@@ -121,7 +133,9 @@ def mainPage() {
             input "outsideWindow", "enum", title: "Alerts that come up outside the window",
                   options: [["hold": "Hold them and send when the window opens"],
                             ["drop": "Skip them; alert at the next check inside the window"]],
-                  defaultValue: "hold", required: true
+                  defaultValue: "hold", required: true, submitOnChange: true
+            String skipWarn = skippedAlertWarning()
+            if (skipWarn) paragraph warnHtml(skipWarn)
             if (criticalThreshold != null) {
                 input "criticalBypass", "bool", title: "Critical alerts ignore the window and mode limits", defaultValue: true
             }
@@ -192,7 +206,10 @@ def mainPage() {
 
         section("<b>Notifications</b>") {
             input "notifyDevices", "capability.notification", title: "Hubitat notification devices (Hubitat app, Pushover, etc.)",
-                  multiple: true, required: false
+                  multiple: true, required: false, submitOnChange: true
+            if (!notifyDevices && !useTwilio) {
+                paragraph warnHtml("Nowhere to send alerts yet. Choose a notification device here or turn on Twilio SMS below.")
+            }
             input "includeHubName", "bool", title: "Prefix Hubitat notifications with the hub name (${location?.name})", defaultValue: true
             input "includeHubNameSms", "bool", title: "Prefix Twilio text messages with the hub name", defaultValue: false
             input "restrictModes", "mode", title: "Only send notifications in these modes (blank = all)", multiple: true, required: false
@@ -227,11 +244,13 @@ def mainPage() {
                 input "staleLineTemplate", "text", title: "Offline device line", defaultValue: T_DEFAULTS.staleLine, required: false
                 paragraph "<b>Summaries and notices</b>"
                 input "allOkTemplate", "text", title: "Summary when nothing is low", defaultValue: T_DEFAULTS.allOk, required: false
+                input "noReadingTemplate", "text", title: "Devices with no battery reading (reports and summaries)",
+                      defaultValue: T_DEFAULTS.noReading, required: false
                 input "limitTemplate", "text", title: "Message limit reached notice", defaultValue: T_DEFAULTS.limit, required: false
                 input "smsLimitTemplate", "text", title: "SMS limit reached notice (texts only)", defaultValue: T_DEFAULTS.smsLimit, required: false
                 input "testPrefixTemplate", "text", title: "Test notification label", defaultValue: T_DEFAULTS.testPrefix, required: false
                 paragraph "<small>Extra placeholders here: <code>%count%</code> number of devices · <code>%hours%</code> offline hours setting · " +
-                          "<code>%ago%</code> time since last activity · <code>%max%</code> message limit · <code>%period%</code> hour/day/week · " +
+                          "<code>%ago%</code> time since last activity · <code>%list%</code> device names · <code>%max%</code> message limit · <code>%period%</code> hour/day/week · " +
                           "<code>%until%</code> when alerts resume. Critical/final-reminder tags are added after each device line.</small>"
             }
             input "customMessage", "text", title: "One-off message to send now", required: false
@@ -298,10 +317,11 @@ def initialize() {
     if (state.alertCount == null) state.alertCount = [:]
     if (state.firstAlert == null) state.firstAlert = [:]
     if (state.pendingRecovered == null) state.pendingRecovered = []
-    state.limitNotified = false        // unschedule() cleared any pending quotaReset; re-arm on next hit
     if (state.version != APP_VERSION) {
         log.info "${DEFAULT_NAME} ${state.version ? "updated ${state.version} → " : 'installed '}${APP_VERSION}"
         state.version = APP_VERSION
+        state.remove("limitNotified")      // replaced by limitNoticeAt / smsLimitNoticeAt in 1.5.1
+        state.remove("smsLimitNotified")
     }
     migrateSettings()
     pruneState()
@@ -334,6 +354,8 @@ def initialize() {
             break
         default:
             logDebug "Scheduled checks off"
+            // Nothing else would notice a silent device, so look once an hour
+            if (((staleHours ?: 0) as Integer) > 0) schedule("0 ${new Random().nextInt(60)} * * * ?", "offlineCheck")
     }
 
     if (logEnable) runIn(1800, "logsOff")
@@ -359,22 +381,26 @@ def batteryHandler(evt) {
     String id = dev.id.toString()
     logDebug "${dev.displayName} battery event: ${level}%"
 
-    if (level <= (threshold as Integer)) {
+    if (level <= lowThreshold()) {
         boolean crit = isCritical(level)
         if (dueForAlert(id, level)) {
             if (canAlertNow(crit)) {
                 notify(renderAlert(crit ? "critical" : "low", dev.displayName, level) + alertSuffix(id, level, false))
                 markAlerted(id, level)
-                scheduleNextRepeat()
             } else {
-                logDebug "Held alert for ${dev.displayName} (outside alert window/mode)"
+                logDebug "Held alert for ${dev.displayName} (outside alert window/mode, or message limit reached)"
+                noteHeldByLimit()
             }
         }
+        scheduleNextRepeat()                // even when not due: re-arms after the level dipped back down
     } else if (isRecovered(id, level)) {
         clearAlerted(id)
         if (notifyRecovery != false) {
             if (canAlertNow(false)) notify(renderAlert("recovery", dev.displayName, level))
-            else if (outsideWindow != "drop") addPendingRecovery(tpl("recoveredLineTemplate", "recoveredLine", dev.displayName, level))
+            else {
+                if (keepHeldRecovery()) addPendingRecovery(tpl("recoveredLineTemplate", "recoveredLine", dev.displayName, level))
+                noteHeldByLimit()
+            }
         }
         scheduleNextRepeat()
     }
@@ -387,9 +413,14 @@ def modeHandler(evt) {
 }
 
 def windowOpened() {
-    if (!canAlertNow(false)) return            // e.g. a day not in the selected days
-    if (outsideWindow != "drop") evaluateAll([catchup: true])
+    // canAlertNow is false on e.g. a day not in the selected days
+    if (outsideWindow != "drop" && canAlertNow(false)) evaluateAll([catchup: true])
     else scheduleNextRepeat()
+}
+
+// Hourly, only when scheduled checks are off and offline detection is on
+def offlineCheck() {
+    evaluateAll([catchup: true])
 }
 
 def repeatCheck() {
@@ -469,27 +500,40 @@ def evaluateAll(data = null) {
     List<String> recovered = []
     List staleNew = []
     List staleAll = []
+    List<String> noReading = []
+    boolean held = false    // something is waiting to be sent
 
     batteryDevices?.each { d ->
         String id = d.id.toString()
         Integer lvl = toLevel(d.currentValue("battery"))
 
         if (lvl != null) {
-            if (lvl <= (threshold as Integer)) {
-                lowAll << [name: d.displayName, level: lvl]
+            if (lvl <= lowThreshold()) {
                 boolean crit = isCritical(lvl)
-                if ((crit ? okCrit : okNormal) && dueForAlert(id, lvl)) {
-                    lowDue << [name: d.displayName, level: lvl, suffix: alertSuffix(id, lvl, true)]
-                    markAlerted(id, lvl)
+                Map item = [name: d.displayName, level: lvl, suffix: crit ? " (CRITICAL)" : ""]
+                lowAll << item
+                if (dueForAlert(id, lvl)) {
+                    if (crit ? okCrit : okNormal) {
+                        item.suffix = alertSuffix(id, lvl, true)
+                        lowDue << item
+                        markAlerted(id, lvl)
+                    } else {
+                        held = true
+                    }
                 }
             } else if (isRecovered(id, lvl)) {
                 clearAlerted(id)
                 if (notifyRecovery != false) {
                     String line = tpl("recoveredLineTemplate", "recoveredLine", d.displayName, lvl)
                     if (okNormal) recovered << line
-                    else if (outsideWindow != "drop") addPendingRecovery(line)
+                    else {
+                        if (keepHeldRecovery()) addPendingRecovery(line)
+                        held = true
+                    }
                 }
             }
+        } else {
+            noReading << d.displayName.toString()
         }
 
         Integer sh = (staleHours ?: 0) as Integer
@@ -499,9 +543,13 @@ def evaluateAll(data = null) {
             if (isStale) {
                 String ago = last ? "${((now() - last.time) / 3600000L) as Long}h ago" : "never"
                 staleAll << [name: d.displayName, ago: ago]
-                if (!state.stale?.get(id) && okNormal) {
-                    staleNew << [name: d.displayName, ago: ago]
-                    setMapKey("stale", id, now())
+                if (!state.stale?.get(id)) {
+                    if (okNormal) {
+                        staleNew << [name: d.displayName, ago: ago]
+                        setMapKey("stale", id, now())
+                    } else {
+                        held = true
+                    }
                 }
             } else if (state.stale?.get(id)) {
                 removeMapKey("stale", id)
@@ -523,9 +571,13 @@ def evaluateAll(data = null) {
         // Full report
         if (lowAll) {
             lines << tpl("listHeaderTemplate", "listHeader", null, null, [count: lowAll.size()])
-            lowAll.each { lines << tpl("listLineTemplate", "listLine", it.name, it.level) }
+            lowAll.each { lines << tpl("listLineTemplate", "listLine", it.name, it.level) + it.suffix }
         } else {
-            lines << tpl("allOkTemplate", "allOk", null, null, [count: batteryDevices?.size() ?: 0])
+            Integer readable = (batteryDevices?.size() ?: 0) - noReading.size()
+            if (readable > 0 || !noReading) lines << tpl("allOkTemplate", "allOk", null, null, [count: readable])
+        }
+        if (noReading) {
+            lines << tpl("noReadingTemplate", "noReading", null, null, [count: noReading.size(), list: noReading.join(", ")])
         }
         if (staleAll) {
             lines << tpl("staleHeaderTemplate", "staleHeader", null, null, [count: staleAll.size(), hours: staleHours])
@@ -555,6 +607,7 @@ def evaluateAll(data = null) {
 
     if (lines) notify(lines.join("\n"))
     else logDebug "Check complete — nothing to report"
+    if (held) noteHeldByLimit()
 
     scheduleNextRepeat()
     updateAppLabel(lowAll.size())
@@ -602,11 +655,15 @@ private void clearAlerted(String id) {
 }
 
 private boolean isRecovered(String id, Integer level) {
-    return state.alerted?.containsKey(id) && level >= ((threshold as Integer) + RECOVERY_MARGIN)
+    return state.alerted?.containsKey(id) && level >= Math.min(100, lowThreshold() + RECOVERY_MARGIN)
 }
 
 private boolean isCritical(Integer level) {
-    return criticalThreshold != null && level <= (criticalThreshold as Integer)
+    return criticalThreshold != null && level <= (criticalThreshold as Integer) && level <= lowThreshold()
+}
+
+private Integer lowThreshold() {
+    return (threshold ?: 25) as Integer
 }
 
 private void addPendingRecovery(String line) {
@@ -633,16 +690,24 @@ private Long stopAfterMs() {
     return (stopAfterUnit == "hours") ? n * 3600000L : n * 86400000L
 }
 
-// Is a notification allowed right now?
+// Is a notification allowed right now? A pure check: it never sends or schedules anything.
 private boolean canAlertNow(boolean critical) {
     if (critical && criticalThreshold != null && criticalBypass != false) return true
+    return inWindowAndMode() && limitAllows()
+}
+
+private boolean inWindowAndMode() {
     if (restrictModes && !(location.mode in restrictModes)) return false
-    if (!inAlertWindow()) return false
-    if (limitScope != "sms" && !quotaAvailable("sentLog")) {
-        handleQuotaHit()
-        return false
-    }
-    return true
+    return inAlertWindow()
+}
+
+private boolean limitAllows() {
+    return limitScope == "sms" || quotaAvailable("sentLog")
+}
+
+// "Skip" only applies to the window and modes; messages held by the limit are always kept
+private boolean keepHeldRecovery() {
+    return outsideWindow != "drop" || inWindowAndMode()
 }
 
 /* ============================== MESSAGE LIMIT ============================== */
@@ -673,28 +738,42 @@ private void recordSend(String key) {
     state[key] = l
 }
 
-// Seconds until the oldest counted message ages out of the window
+// Seconds until enough counted messages age out of the window to allow another one
 private Integer secondsUntilQuotaFrees(String key) {
-    List<Long> l = recentSends(key)
-    if (!l) return 60
-    Long freeAt = l.min() + limitPeriodMs()
-    return Math.max(60, ((freeAt - now()) / 1000L) as Integer)
+    List<Long> l = recentSends(key).sort()
+    Integer max = (maxMessages ?: 0) as Integer
+    if (!l || max <= 0) return 60
+    Long freeAt = l[Math.max(0, l.size() - max)] + limitPeriodMs()
+    return Math.max(60, (((freeAt - now()) / 1000L) as Integer) + 2)    // +2 so we never wake up early
 }
 
-private void handleQuotaHit() {
-    if (state.limitNotified) return
-    state.limitNotified = true
-    Integer secs = secondsUntilQuotaFrees("sentLog")
-    runIn(secs, "quotaReset")
-    String until = new Date(now() + secs * 1000L).format("MMM d h:mm a", location.timeZone ?: TimeZone.getDefault())
+// Resume automatically once the message limit frees up
+private void armQuotaReset() {
+    if (inWindowAndMode() && !limitAllows()) runIn(secondsUntilQuotaFrees("sentLog"), "quotaReset")
+}
+
+// Call when an alert is being held: if the message limit is the reason, resume later and
+// tell the user, at most once per limit period.
+private void noteHeldByLimit() {
+    if (!inWindowAndMode() || limitAllows()) return
+    armQuotaReset()
+    if (!limitNoticeDue("limitNoticeAt")) return
+    String until = fmtShort(now() + secondsUntilQuotaFrees("sentLog") * 1000L)
     log.warn "Message limit reached (${maxMessages} per ${maxMessagesPeriod ?: 'day'}); alerts paused until ${until}"
     if (limitNotice != false) {
         notify(tpl("limitTemplate", "limit", null, null, [max: maxMessages, period: maxMessagesPeriod ?: "day", until: until]), false, true)
     }
 }
 
+// True once per limit period for the given notice; records that it was used
+private boolean limitNoticeDue(String key) {
+    Long last = state[key] as Long
+    if (last && (now() - last) < limitPeriodMs()) return false
+    state[key] = now()
+    return true
+}
+
 def quotaReset() {
-    state.limitNotified = false
     if (canAlertNow(false)) evaluateAll([catchup: true])     // send anything that was waiting
     else scheduleNextRepeat()
 }
@@ -702,38 +781,69 @@ def quotaReset() {
 private boolean inAlertWindow() {
     TimeZone tz = location.timeZone ?: TimeZone.getDefault()
     Date n = new Date()
-    if (alertDays && !(n.format("EEEE", tz) in alertDays)) return false
+    Date dayRef = n
+    boolean inHours = true
     if (alertStart && alertEnd) {
         Integer cur = minutesOfDay(n, tz)
         Integer s = minutesOfDay(toDateTime(alertStart), tz)
         Integer e = minutesOfDay(toDateTime(alertEnd), tz)
-        if (s == e) return true
-        return (s < e) ? (cur >= s && cur < e) : (cur >= s || cur < e)   // handles overnight windows
+        if (s < e) {
+            inHours = cur >= s && cur < e
+        } else if (s > e) {                                  // overnight window
+            inHours = cur >= s || cur < e
+            if (cur < e) dayRef = new Date(n.time - 86400000L)   // early hours belong to the day it opened
+        }
     }
-    return true
+    return inHours && (!alertDays || (dayRef.format("EEEE", tz) in alertDays))
+}
+
+// Explains when the "skip" option could mean an alert is never sent
+private String skippedAlertWarning() {
+    if (outsideWindow != "drop") return null
+    boolean hasHours = alertStart && alertEnd
+    if (!hasHours && !alertDays) return null
+    if (checkMode == "off" && ((staleHours ?: 0) as Integer) <= 0) {
+        return "Scheduled checks are off, so alerts skipped outside the window may never be sent. Turn on a scheduled check or choose Hold."
+    }
+    if (checkMode == "daily" && checkTime && hasHours) {
+        TimeZone tz = location.timeZone ?: TimeZone.getDefault()
+        Integer c = minutesOfDay(toDateTime(checkTime), tz)
+        Integer s = minutesOfDay(toDateTime(alertStart), tz)
+        Integer e = minutesOfDay(toDateTime(alertEnd), tz)
+        boolean inside = (s == e) || (s < e ? (c >= s && c < e) : (c >= s || c < e))
+        if (!inside) return "The daily check runs outside the alert window, so skipped alerts may never be sent. Move the check inside the window or choose Hold."
+    }
+    return null
 }
 
 private Integer minutesOfDay(Date d, TimeZone tz) {
     return d.format("H", tz).toInteger() * 60 + d.format("m", tz).toInteger()
 }
 
-// Schedule the next repeat reminder for whichever alerted device is due soonest
+// Schedule the next repeat reminder for whichever low device is due soonest
 private void scheduleNextRepeat() {
+    armQuotaReset()
     Long iv = repeatIntervalMs()
     if (!iv) { unschedule("repeatCheck"); return }
     boolean normalOk = canAlertNow(false)
+    boolean critOk = canAlertNow(true)
     Long next = null
-    ((state.alerted ?: [:]) as Map).each { id, last ->
-        String sid = id.toString()
-        if (repeatsExhausted(sid)) return
+    batteryDevices?.each { d ->
+        String sid = d.id.toString()
+        Long last = state.alerted?.get(sid) as Long
+        if (!last || repeatsExhausted(sid)) return
+        // Only devices that are low right now. One hovering between the threshold and the
+        // recovery level has nothing to send, and would otherwise be "due" every minute.
+        Integer lvl = toLevel(d.currentValue("battery"))
+        if (lvl == null || lvl > lowThreshold()) return
         // Outside the window only critical devices (with bypass) keep repeating;
         // the rest resume when the window opens.
-        if (!normalOk && !(state.critical?.get(sid) && canAlertNow(true))) return
-        Long due = (last as Long) + iv
+        if (!(isCritical(lvl) ? critOk : normalOk)) return
+        Long due = last + iv
         if (next == null || due < next) next = due
     }
     if (next == null) { unschedule("repeatCheck"); return }
-    Integer secs = Math.max(60, ((next - now()) / 1000L) as Integer)
+    Integer secs = Math.max(60, (((next - now()) / 1000L) as Integer) + 1)
     runIn(secs, "repeatCheck")
     logDebug "Next repeat check in ${secs}s"
 }
@@ -828,6 +938,7 @@ private void notify(String msg, boolean withFooter = true, boolean bypassLimit =
     String full = (includeHubName != false) ? "[${location.name}] ${msg}" : msg       // Hubitat notifications
     String sms  = (includeHubNameSms == true) ? "[${location.name}] ${msg}" : msg       // Twilio texts
 
+    if (!notifyDevices && !useTwilio) log.warn "No notification device or Twilio set up; message not delivered"
     notifyDevices?.each { d ->
         try { d.deviceNotification(full) } catch (e) { log.warn "Notification to ${d.displayName} failed: ${e.message}" }
     }
@@ -837,13 +948,10 @@ private void notify(String msg, boolean withFooter = true, boolean bypassLimit =
         if (bypassLimit || limitScope != "sms") {
             sendTwilio(sms)
         } else if (quotaAvailable("smsLog")) {
-            state.smsLimitNotified = false
             sendTwilio(sms)
             recordSend("smsLog")
-        } else if (!state.smsLimitNotified) {
-            state.smsLimitNotified = true
-            Integer secs = secondsUntilQuotaFrees("smsLog")
-            String until = new Date(now() + secs * 1000L).format("MMM d h:mm a", location.timeZone ?: TimeZone.getDefault())
+        } else if (limitNoticeDue("smsLimitNoticeAt")) {
+            String until = fmtShort(now() + secondsUntilQuotaFrees("smsLog") * 1000L)
             log.warn "SMS limit reached; texts paused until ${until} (Hubitat notifications continue)"
             if (limitNotice != false) {
                 String prefix = (includeHubNameSms == true) ? "[${location.name}] " : ""
@@ -861,7 +969,7 @@ private void sendTwilio(String msg) {
     if (warn) { log.warn "Twilio not sent: ${warn}"; return }
 
     List<String> numbers = parseNumbers(twilioTo)
-    List<String> parts = chunkMessage(msg, SMS_CHUNK)
+    List<String> parts = chunkMessage(smsText(msg), SMS_CHUNK)
     String auth = "${twilioSid.trim()}:${twilioToken.trim()}".bytes.encodeBase64().toString()
 
     numbers.each { to ->
@@ -887,6 +995,12 @@ private void sendTwilio(String msg) {
             }
         }
     }
+}
+
+// One fancy character drops a text from 160 to 70 characters per segment, so use plain ones
+private String smsText(String msg) {
+    return msg.replace("•", "-").replace("·", "-").replace("—", "-").replace("–", "-").replace("…", "...")
+              .replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
 }
 
 def twilioResponse(resp, data) {
@@ -1059,6 +1173,14 @@ private List<String> chunkMessage(String msg, Integer max) {
     }
     if (cur.length() > 0) out << cur.toString()
     return out
+}
+
+private String fmtShort(Long ms) {
+    return new Date(ms).format("MMM d h:mm a", location.timeZone ?: TimeZone.getDefault())
+}
+
+private String warnHtml(String msg) {
+    return "<span style='color:#c0392b'>${msg}</span>"
 }
 
 private String fmtDate(Date d) {

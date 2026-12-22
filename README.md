@@ -2,19 +2,19 @@
 
 A Hubitat Elevation app that watches battery levels on your devices and alerts you when they run low, through Hubitat notification devices and/or Twilio SMS.
 
-**Current version:** 1.5.0 (2026-12-19)
+**Current version:** 1.5.1 (2026-12-21)
 
 ## Features
 
 - **Low and critical thresholds**: alerts the moment a device reports a low battery
 - **Scheduled checks**: every 1–12 hours or daily at a set time, with optional polling (`refresh`) before each check
-- **Recovery and offline notices**: tells you when a battery is replaced, and flags devices with no activity in N hours
+- **Recovery and offline notices**: tells you when a battery is replaced, and flags devices with no activity in N hours (checked hourly even when scheduled checks are off)
 - **Alert Timing**
-  - *When*: days of the week plus a From/Until window (overnight windows work); hold or skip alerts outside it
+  - *When*: days of the week plus a From/Until window (overnight windows work, and count toward the day they open); hold or skip alerts outside it
   - *How often*: repeat every N minutes, hours or days while a device stays low
   - *How long*: stop after N alerts per device or after a set time
   - *How many*: overall cap per hour/day/week, for all messages or Twilio SMS only
-- **Custom messages**: every message is editable, including single-device alerts, multi-device lists, reminders, recovered/offline lists, summaries, limit notices and the test label. Placeholders: `%device%`, `%level%`, `%threshold%`, `%hub%`, `%time%`, `%app%`, plus `%count%`, `%hours%`, `%ago%`, `%max%`, `%period%`, `%until%` where they apply. `\n` gives a line break. You can also add extra text to every alert or send a one-off message
+- **Custom messages**: every message is editable, including single-device alerts, multi-device lists, reminders, recovered/offline lists, summaries, limit notices and the test label. Placeholders: `%device%`, `%level%`, `%threshold%`, `%hub%`, `%time%`, `%app%`, plus `%count%`, `%hours%`, `%ago%`, `%max%`, `%period%`, `%until%`, `%list%` where they apply. `\n` gives a line break. You can also add extra text to every alert or send a one-off message
 - **Device Status list** on the main page: every device with battery level and bar, status (OK, Low, Critical, Offline), alert history and next reminder, last report and last activity; plus Refresh and Poll now buttons
 - **Twilio SMS**: From number or Messaging Service SID, multiple recipients, long messages split automatically
 
@@ -45,6 +45,7 @@ Battery-powered Zigbee/Z-Wave sensors sleep and usually won't answer a refresh u
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.5.1 | 2026-12-21 | Fixes: 60-second check loop when a device sits just above the threshold; duplicate alerts from simultaneous reports; repeated limit notices; overnight windows with selected days; CRITICAL tag in summaries. Offline checks run without scheduled checks (new installs default to 48 hours), devices with no battery reading are listed, new settings warnings, plain punctuation in texts to save SMS segments |
 | 1.5.0 | 2026-12-19 | Device Status list on the main page with status, alert history and next reminder; Refresh and Poll now buttons |
 | 1.4.0 | 2026-12-19 | Every message customizable (lists, reminders, recovered/offline, summaries, limit notices, test label); `\n` line breaks |
 | 1.3.2 | 2026-12-19 | Separate hub-name setting for Twilio texts (off by default) |
