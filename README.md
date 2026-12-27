@@ -2,7 +2,7 @@
 
 A Hubitat Elevation app that watches battery levels on your devices and alerts you when they run low, through Hubitat notification devices and/or Twilio SMS.
 
-**Current version:** 1.5.1 (2026-12-21)
+**Current version:** 1.5.2 (2026-12-27)
 
 ## Features
 
@@ -45,6 +45,7 @@ Battery-powered Zigbee/Z-Wave sensors sleep and usually won't answer a refresh u
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.5.2 | 2026-12-27 | Failed texts are retried after 1 and 5 minutes when the problem is temporary; colors readable in the hub's dark mode (platform 2.5.3); app label written only when it changes; warning when the daily check has no time set, and offline checks still run in that case |
 | 1.5.1 | 2026-12-21 | Fixes: 60-second check loop when a device sits just above the threshold; duplicate alerts from simultaneous reports; repeated limit notices; overnight windows with selected days; CRITICAL tag in summaries. Offline checks run without scheduled checks (new installs default to 48 hours), devices with no battery reading are listed, new settings warnings, plain punctuation in texts to save SMS segments |
 | 1.5.0 | 2026-12-19 | Device Status list on the main page with status, alert history and next reminder; Refresh and Poll now buttons |
 | 1.4.0 | 2026-12-19 | Every message customizable (lists, reminders, recovered/offline, summaries, limit notices, test label); `\n` line breaks |

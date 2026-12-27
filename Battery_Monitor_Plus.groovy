@@ -18,6 +18,10 @@
  *  ----------------------------------------------------------------------------
  *  Version history
  *  ----------------------------------------------------------------------------
+ *  1.5.2  2026-12-27  Failed texts are retried after 1 and 5 minutes when the problem is temporary (hub
+ *                     2.5.3 no longer retries web requests itself); app label only written when it
+ *                     changes; colors readable in the hub's dark mode; warning when the daily check
+ *                     has no time set, and offline checks still run in that case.
  *  1.5.1  2026-12-21  Fixes: no more 60-second check loop when a device sits just above the
  *                     threshold; single-threaded so simultaneous reports can't clash; limit
  *                     notice sent once per period and only when an alert is held; offline
@@ -42,9 +46,10 @@
 
 import groovy.transform.Field
 
-@Field static final String  APP_VERSION = "1.5.1"
-@Field static final String  APP_DATE    = "2026-12-21"
+@Field static final String  APP_VERSION = "1.5.2"
+@Field static final String  APP_DATE    = "2026-12-27"
 @Field static final Integer RECOVERY_MARGIN = 5          // % above threshold before a device counts as recovered
+@Field static final List    SMS_RETRY = [60, 300]        // seconds before each retry of a failed text
 @Field static final Integer SMS_CHUNK = 1500             // Twilio Body max is 1600 chars
 @Field static final String  DEFAULT_NAME = "Battery Monitor Plus"
 @Field static final Map T_DEFAULTS = [
@@ -128,7 +133,7 @@ def mainPage() {
             input "alertStart", "time", title: "From", required: false, width: 6
             input "alertEnd", "time", title: "Until", required: false, width: 6
             if ((alertStart && !alertEnd) || (!alertStart && alertEnd)) {
-                paragraph "<span style='color:#c0392b'>Set both From and Until, or neither.</span>"
+                paragraph "<span style='color:#e0483a'>Set both From and Until, or neither.</span>"
             }
             input "outsideWindow", "enum", title: "Alerts that come up outside the window",
                   options: [["hold": "Hold them and send when the window opens"],
@@ -187,8 +192,9 @@ def mainPage() {
                                 ["6": "6 hours"], ["8": "8 hours"], ["12": "12 hours"]],
                       defaultValue: "6", required: true
             }
-            if (checkMode == "daily") {
-                input "checkTime", "time", title: "Time of day", required: true
+            if ((checkMode ?: "daily") == "daily") {
+                input "checkTime", "time", title: "Time of day", required: true, submitOnChange: true
+                if (!checkTime) paragraph warnHtml("Set a time of day, or the daily check won't run.")
             }
             if (checkMode && checkMode != "off") {
                 input "refreshBeforeCheck", "bool", title: "Poll devices (send refresh) before each scheduled check",
@@ -266,7 +272,7 @@ def mainPage() {
                 input "twilioMsgSvc", "text", title: "…or Messaging Service SID (starts with MG) — used instead of From if set", required: false
                 input "twilioTo", "text", title: "Send to (E.164, comma-separated for multiple)", required: true
                 String warn = twilioConfigWarning()
-                if (warn) paragraph "<span style='color:#c0392b'>${warn}</span>"
+                if (warn) paragraph "<span style='color:#e0483a'>${warn}</span>"
             }
         }
 
@@ -350,8 +356,10 @@ def initialize() {
             if (checkTime) {
                 schedule(checkTime, "scheduledCheck")
                 logDebug "Scheduled daily check at ${checkTime}"
+                break
             }
-            break
+            log.warn "The daily check has no time set, so it won't run. Open the app and choose a time."
+            // falls through: still look for silent devices
         default:
             logDebug "Scheduled checks off"
             // Nothing else would notice a silent device, so look once an hour
@@ -970,31 +978,41 @@ private void sendTwilio(String msg) {
 
     List<String> numbers = parseNumbers(twilioTo)
     List<String> parts = chunkMessage(smsText(msg), SMS_CHUNK)
-    String auth = "${twilioSid.trim()}:${twilioToken.trim()}".bytes.encodeBase64().toString()
 
     numbers.each { to ->
         parts.eachWithIndex { part, i ->
             String bodyText = parts.size() > 1 ? "(${i + 1}/${parts.size()}) ${part}" : part
-            Map form = [To: to, Body: bodyText]
-            if (twilioMsgSvc?.trim()) form.MessagingServiceSid = twilioMsgSvc.trim()
-            else form.From = twilioFrom.trim()
-
-            Map params = [
-                uri               : "https://api.twilio.com",
-                path              : "/2010-04-01/Accounts/${twilioSid.trim()}/Messages.json",
-                requestContentType: "application/x-www-form-urlencoded",
-                contentType       : "application/json",
-                headers           : [Authorization: "Basic ${auth}"],
-                body              : urlEncode(form),
-                timeout           : 20
-            ]
-            try {
-                asynchttpPost("twilioResponse", params, [to: to])
-            } catch (e) {
-                log.error "Twilio request error: ${e.message}"
-            }
+            postSms([to: to.toString(), body: bodyText.toString(), tries: 0])
         }
     }
+}
+
+// job: to, body, tries (retries used so far)
+private void postSms(Map job) {
+    String auth = "${twilioSid.trim()}:${twilioToken.trim()}".bytes.encodeBase64().toString()
+    Map form = [To: job.to, Body: job.body]
+    if (twilioMsgSvc?.trim()) form.MessagingServiceSid = twilioMsgSvc.trim()
+    else form.From = twilioFrom.trim()
+
+    Map params = [
+        uri               : "https://api.twilio.com",
+        path              : "/2010-04-01/Accounts/${twilioSid.trim()}/Messages.json",
+        requestContentType: "application/x-www-form-urlencoded",
+        contentType       : "application/json",
+        headers           : [Authorization: "Basic ${auth}"],
+        body              : urlEncode(form),
+        timeout           : 20
+    ]
+    try {
+        asynchttpPost("twilioResponse", params, job)
+    } catch (e) {
+        log.error "Twilio request error: ${e.message}"
+    }
+}
+
+def retrySms(Map job) {
+    if (!useTwilio || twilioConfigWarning() || !(job.to in parseNumbers(twilioTo))) return   // settings changed meanwhile
+    postSms(job)
 }
 
 // One fancy character drops a text from 160 to 70 characters per segment, so use plain ones
@@ -1008,6 +1026,16 @@ def twilioResponse(resp, data) {
     if (resp.hasError()) {
         String detail = ""
         try { detail = resp.getErrorData() ?: resp.getErrorMessage() } catch (ignored) { detail = resp.getErrorMessage() }
+        int code = (resp.status ?: 0) as int
+        int tries = (data?.tries ?: 0) as int
+        // 408 is also what a hub without internet gets. A rare duplicate text beats a missed alert.
+        if ((code == 0 || code == 408 || code == 429 || code >= 500) && data?.body && tries < SMS_RETRY.size()) {
+            Integer wait = SMS_RETRY[tries] as Integer
+            log.warn "Twilio SMS to ${data.to} failed (HTTP ${code}): ${detail}. Retrying in ${wait} seconds"
+            state.lastTwilioResult = "Failed to ${data.to} (HTTP ${code}) at ${stamp}, retrying"
+            runIn(wait, "retrySms", [overwrite: false, data: [to: data.to, body: data.body, tries: tries + 1]])
+            return
+        }
         log.error "Twilio SMS to ${data?.to} failed (HTTP ${resp.status}): ${detail}"
         state.lastTwilioResult = "FAILED to ${data?.to} (HTTP ${resp.status}) at ${stamp}"
     } else {
@@ -1053,9 +1081,9 @@ private String buildStatusTable() {
         [dev: d, level: lvl, status: status, offline: offline, rank: rank, last: last]
     }.sort { a, b -> a.rank <=> b.rank ?: ((a.level ?: 999) <=> (b.level ?: 999)) ?: a.dev.displayName <=> b.dev.displayName }
 
-    Map statusColor = ["Critical": "#922b21", "Low": "#c0392b", "OK": "#1e8449", "Unknown": "#888"]
-    String th = "style='text-align:left;padding:4px 8px;border-bottom:1px solid #ccc;white-space:nowrap'"
-    String td = "style='padding:4px 8px;border-bottom:1px solid #eee;vertical-align:top'"
+    Map statusColor = ["Critical": "#e0483a", "Low": "#e0483a", "OK": "#27925a", "Unknown": "#838383"]
+    String th = "style='text-align:left;padding:4px 8px;border-bottom:1px solid rgba(128,128,128,.5);white-space:nowrap'"
+    String td = "style='padding:4px 8px;border-bottom:1px solid rgba(128,128,128,.25);vertical-align:top'"
     StringBuilder sb = new StringBuilder()
     sb << "<div style='overflow-x:auto'><table style='border-collapse:collapse;width:100%;font-size:14px'>"
     sb << "<tr><th ${th}>Device</th><th ${th}>Battery</th><th ${th}>Status</th><th ${th}>Alerts</th>" +
@@ -1065,13 +1093,13 @@ private String buildStatusTable() {
         def d = r.dev
         String id = d.id.toString()
         Integer lvl = r.level
-        String color = lvl == null ? "#888" : (lvl <= thr ? "#c0392b" : (lvl <= thr + 10 ? "#d68910" : "#1e8449"))
+        String color = lvl == null ? "#838383" : (lvl <= thr ? "#e0483a" : (lvl <= thr + 10 ? "#c47a00" : "#27925a"))
         String bar = lvl == null ? "" :
-            "<div style='width:60px;height:6px;background:#eee;border-radius:3px;margin-top:3px'>" +
+            "<div style='width:60px;height:6px;background:rgba(128,128,128,.25);border-radius:3px;margin-top:3px'>" +
             "<div style='width:${Math.max(0, Math.min(100, lvl)) * 0.6}px;height:6px;background:${color};border-radius:3px'></div></div>"
 
         String statusHtml = "<b style='color:${statusColor[r.status]}'>${r.status}</b>"
-        if (r.offline) statusHtml += " <span style='color:#7d3c98'>· Offline</span>"
+        if (r.offline) statusHtml += " <span style='color:#a45fc0'>· Offline</span>"
 
         // Alert history for this device
         String alerts = "—"
@@ -1122,7 +1150,8 @@ private void updateAppLabel(Integer lowCount = null) {
         }
     }
     String base = appName ?: DEFAULT_NAME
-    app.updateLabel(lowCount > 0 ? "${base} <span style='color:#c0392b'>(${lowCount} low)</span>" : base)
+    String label = lowCount > 0 ? "${base} <span style='color:#e0483a'>(${lowCount} low)</span>" : base
+    if (app.label != label) app.updateLabel(label)      // skip the database write when nothing changed
 }
 
 private Date lastSeen(d) {
@@ -1180,7 +1209,7 @@ private String fmtShort(Long ms) {
 }
 
 private String warnHtml(String msg) {
-    return "<span style='color:#c0392b'>${msg}</span>"
+    return "<span style='color:#e0483a'>${msg}</span>"
 }
 
 private String fmtDate(Date d) {
