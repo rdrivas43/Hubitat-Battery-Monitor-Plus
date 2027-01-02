@@ -1,0 +1,22 @@
+{
+  "packageName": "Battery Monitor Plus",
+  "author": "RDR",
+  "version": "1.6.0",
+  "minimumHEVersion": "2.3.0",
+  "dateReleased": "2027-01-01",
+  "documentationLink": "https://github.com/rdrivas43/Hubitat-Battery-Monitor-Plus#readme",
+  "communityLink": "https://github.com/rdrivas43/Hubitat-Battery-Monitor-Plus/issues",
+  "releaseNotes": "1.6.0 - Twilio API Key support, delivery check, masked phone numbers, text retries survive Done.",
+  "apps": [
+    {
+      "id": "691edbf5-e1dc-4e2d-a875-4e7b1f82c82b",
+      "name": "Battery Monitor Plus",
+      "namespace": "rdrcode",
+      "location": "https://raw.githubusercontent.com/rdrivas43/Hubitat-Battery-Monitor-Plus/main/Battery_Monitor_Plus.groovy",
+      "required": true,
+      "oauth": false,
+      "primary": true
+    }
+  ],
+  "drivers": []
+}

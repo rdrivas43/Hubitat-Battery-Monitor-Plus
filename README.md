@@ -2,7 +2,7 @@
 
 A Hubitat Elevation app that watches battery levels on your devices and alerts you when they run low, through Hubitat notification devices and/or Twilio SMS.
 
-**Current version:** 1.5.2 (2026-12-27)
+**Current version:** 1.6.0 (2027-01-01)
 
 ## Features
 
@@ -20,6 +20,11 @@ A Hubitat Elevation app that watches battery levels on your devices and alerts y
 
 ## Installation
 
+**With Hubitat Package Manager:** choose **Install > From a URL** and paste:
+`https://raw.githubusercontent.com/rdrivas43/Hubitat-Battery-Monitor-Plus/main/packageManifest.json`
+
+**By hand:**
+
 1. In Hubitat, go to **Apps Code**, click **+ New App**, then **Import** and paste:
    ```
    https://raw.githubusercontent.com/rdrivas43/Hubitat-Battery-Monitor-Plus/main/Battery_Monitor_Plus.groovy
@@ -33,6 +38,8 @@ To update later, open the app code and click **Import** again. The URL is saved 
 
 ## Twilio notes
 
+- Use a Twilio **API Key** (SID starting with `SK`, plus its secret) rather than your Auth Token: you can delete a key without affecting anything else. The Auth Token still works if you leave the API Key SID blank.
+- The app checks whether each text was delivered. If one fails for good, your notification devices are told.
 - Phone numbers must be in E.164 format, e.g. `+16175551234`.
 - Trial accounts can only text numbers you've verified in Twilio.
 - US numbers may need A2P 10DLC registration, or carriers may block messages.
@@ -45,6 +52,7 @@ Battery-powered Zigbee/Z-Wave sensors sleep and usually won't answer a refresh u
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.6.0 | 2027-01-01 | Twilio API Key support; delivery check, with failures sent to your notification devices; phone numbers masked in logs and on the app page; tapping Done no longer cancels text retries; device names escaped; less work per battery report; Hubitat Package Manager support |
 | 1.5.2 | 2026-12-27 | Failed texts are retried after 1 and 5 minutes when the problem is temporary; colors readable in the hub's dark mode (platform 2.5.3); app label written only when it changes; warning when the daily check has no time set, and offline checks still run in that case |
 | 1.5.1 | 2026-12-21 | Fixes: 60-second check loop when a device sits just above the threshold; duplicate alerts from simultaneous reports; repeated limit notices; overnight windows with selected days; CRITICAL tag in summaries. Offline checks run without scheduled checks (new installs default to 48 hours), devices with no battery reading are listed, new settings warnings, plain punctuation in texts to save SMS segments |
 | 1.5.0 | 2026-12-19 | Device Status list on the main page with status, alert history and next reminder; Refresh and Poll now buttons |

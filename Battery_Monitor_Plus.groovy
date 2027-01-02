@@ -18,6 +18,10 @@
  *  ----------------------------------------------------------------------------
  *  Version history
  *  ----------------------------------------------------------------------------
+ *  1.6.0  2027-01-01  Twilio API Key support; phone numbers masked in logs and on the app page; checks
+ *                     whether texts were delivered and tells your notification devices when one fails;
+ *                     tapping Done no longer cancels waiting text retries; device names are escaped
+ *                     in the status list; battery reports no longer recount every device.
  *  1.5.2  2026-12-27  Failed texts are retried after 1 and 5 minutes when the problem is temporary (hub
  *                     2.5.3 no longer retries web requests itself); app label only written when it
  *                     changes; colors readable in the hub's dark mode; warning when the daily check
@@ -46,10 +50,11 @@
 
 import groovy.transform.Field
 
-@Field static final String  APP_VERSION = "1.5.2"
-@Field static final String  APP_DATE    = "2026-12-27"
+@Field static final String  APP_VERSION = "1.6.0"
+@Field static final String  APP_DATE    = "2027-01-01"
 @Field static final Integer RECOVERY_MARGIN = 5          // % above threshold before a device counts as recovered
 @Field static final List    SMS_RETRY = [60, 300]        // seconds before each retry of a failed text
+@Field static final List    DELIVERY_CHECKS = [60, 300]  // seconds before each look-up of a text's delivery status
 @Field static final Integer SMS_CHUNK = 1500             // Twilio Body max is 1600 chars
 @Field static final String  DEFAULT_NAME = "Battery Monitor Plus"
 @Field static final Map T_DEFAULTS = [
@@ -267,12 +272,13 @@ def mainPage() {
             input "useTwilio", "bool", title: "Send SMS via Twilio", defaultValue: false, submitOnChange: true
             if (useTwilio) {
                 input "twilioSid", "text", title: "Account SID (starts with AC)", required: true
-                input "twilioToken", "password", title: "Auth Token", required: true
+                input "twilioKeySid", "text", title: "API Key SID (starts with SK). Recommended; leave blank to use the Auth Token", required: false
+                input "twilioToken", "password", title: "API Key Secret (or Auth Token if there's no API Key)", required: true
                 input "twilioFrom", "text", title: "From number in E.164 format (e.g. +16175551234)", required: false
                 input "twilioMsgSvc", "text", title: "…or Messaging Service SID (starts with MG) — used instead of From if set", required: false
                 input "twilioTo", "text", title: "Send to (E.164, comma-separated for multiple)", required: true
                 String warn = twilioConfigWarning()
-                if (warn) paragraph "<span style='color:#e0483a'>${warn}</span>"
+                if (warn) paragraph "<span style='color:#e0483a'>${esc(warn)}</span>"
             }
         }
 
@@ -280,7 +286,7 @@ def mainPage() {
             input "btnTest", "button", title: "Send test notification"
             input "btnCheckNow", "button", title: "Run battery check now"
             if (state.lastCheck) paragraph "<small>Last check: ${fmtDate(new Date(state.lastCheck as Long))}</small>"
-            if (state.lastTwilioResult) paragraph "<small>Last Twilio result: ${state.lastTwilioResult}</small>"
+            if (state.lastTwilioResult) paragraph "<small>Last Twilio result: ${esc(state.lastTwilioResult)}</small>"
         }
 
         section("<b>Logging</b>") {
@@ -308,7 +314,8 @@ def installed() {
 def updated() {
     logDebug "Updated"
     unsubscribe()
-    unschedule()
+    // Only the timers set up again below. Text retries and delivery checks must survive tapping Done.
+    ["scheduledCheck", "offlineCheck", "windowOpened", "repeatCheck", "quotaReset", "evaluateAll", "logsOff"].each { unschedule(it) }
     initialize()
 }
 
@@ -331,6 +338,8 @@ def initialize() {
     }
     migrateSettings()
     pruneState()
+    state.lowNow = [:]                     // thresholds may have changed
+    if (state.lastTwilioResult) state.lastTwilioResult = maskNumbers(state.lastTwilioResult as String)   // saved unmasked before 1.6.0
 
     if (realtimeAlerts != false && batteryDevices) {
         subscribe(batteryDevices, "battery", batteryHandler)
@@ -412,7 +421,12 @@ def batteryHandler(evt) {
         }
         scheduleNextRepeat()
     }
-    updateAppLabel()
+    // Recount for the app label only when this device went low or came back
+    boolean low = level <= lowThreshold()
+    if (state.lowNow?.get(id) != low) {
+        setMapKey("lowNow", id, low)
+        updateAppLabel()
+    }
 }
 
 def modeHandler(evt) {
@@ -987,22 +1001,28 @@ private void sendTwilio(String msg) {
     }
 }
 
+private Map twilioRequest(String file) {
+    String sid = twilioSid.trim()
+    String user = twilioKeySid?.trim() ?: sid          // API Key if there is one, else the Account SID
+    String auth = "${user}:${twilioToken.trim()}".bytes.encodeBase64().toString()
+    return [
+        uri        : "https://api.twilio.com",
+        path       : "/2010-04-01/Accounts/${sid}/${file}".toString(),
+        contentType: "application/json",
+        headers    : [Authorization: "Basic ${auth}".toString()],
+        timeout    : 20
+    ]
+}
+
 // job: to, body, tries (retries used so far)
 private void postSms(Map job) {
-    String auth = "${twilioSid.trim()}:${twilioToken.trim()}".bytes.encodeBase64().toString()
     Map form = [To: job.to, Body: job.body]
     if (twilioMsgSvc?.trim()) form.MessagingServiceSid = twilioMsgSvc.trim()
     else form.From = twilioFrom.trim()
 
-    Map params = [
-        uri               : "https://api.twilio.com",
-        path              : "/2010-04-01/Accounts/${twilioSid.trim()}/Messages.json",
-        requestContentType: "application/x-www-form-urlencoded",
-        contentType       : "application/json",
-        headers           : [Authorization: "Basic ${auth}"],
-        body              : urlEncode(form),
-        timeout           : 20
-    ]
+    Map params = twilioRequest("Messages.json")
+    params.requestContentType = "application/x-www-form-urlencoded"
+    params.body = urlEncode(form)
     try {
         asynchttpPost("twilioResponse", params, job)
     } catch (e) {
@@ -1022,33 +1042,91 @@ private String smsText(String msg) {
 }
 
 def twilioResponse(resp, data) {
-    String stamp = fmtDate(new Date())
-    if (resp.hasError()) {
-        String detail = ""
-        try { detail = resp.getErrorData() ?: resp.getErrorMessage() } catch (ignored) { detail = resp.getErrorMessage() }
-        int code = (resp.status ?: 0) as int
-        int tries = (data?.tries ?: 0) as int
-        // 408 is also what a hub without internet gets. A rare duplicate text beats a missed alert.
-        if ((code == 0 || code == 408 || code == 429 || code >= 500) && data?.body && tries < SMS_RETRY.size()) {
-            Integer wait = SMS_RETRY[tries] as Integer
-            log.warn "Twilio SMS to ${data.to} failed (HTTP ${code}): ${detail}. Retrying in ${wait} seconds"
-            state.lastTwilioResult = "Failed to ${data.to} (HTTP ${code}) at ${stamp}, retrying"
-            runIn(wait, "retrySms", [overwrite: false, data: [to: data.to, body: data.body, tries: tries + 1]])
-            return
-        }
-        log.error "Twilio SMS to ${data?.to} failed (HTTP ${resp.status}): ${detail}"
-        state.lastTwilioResult = "FAILED to ${data?.to} (HTTP ${resp.status}) at ${stamp}"
+    String to = mask(data?.to)
+    int code = (resp.status ?: 0) as int
+    if (code in [200, 201]) {
+        logDebug "Twilio SMS to ${to} accepted (HTTP ${code})"
+        twilioResult("Accepted for ${to}, checking delivery")
+        // Accepted isn't delivered: Twilio or the carrier can still block it, so look up the outcome shortly
+        String sid = null
+        try { sid = resp.getJson()?.sid } catch (ignored) {}
+        if (sid) runIn(DELIVERY_CHECKS[0] as Integer, "checkDelivery", [overwrite: false, data: [to: data.to, sid: sid, checks: 1]])
+        return
+    }
+    String detail = twilioError(resp)
+    int tries = (data?.tries ?: 0) as int
+    // 408 is also what a hub without internet gets. A rare duplicate text beats a missed alert.
+    if ((code == 0 || code == 408 || code == 429 || code >= 500) && data?.body && tries < SMS_RETRY.size()) {
+        Integer wait = SMS_RETRY[tries] as Integer
+        log.warn "Twilio SMS to ${to} failed (HTTP ${code}): ${detail}. Retrying in ${wait} seconds"
+        twilioResult("Failed to ${to} (HTTP ${code}), retrying")
+        runIn(wait, "retrySms", [overwrite: false, data: [to: data.to, body: data.body, tries: tries + 1]])
+        return
+    }
+    smsFailed(to, "HTTP ${code}: ${detail}")
+}
+
+def checkDelivery(Map job) {
+    if (!useTwilio || twilioConfigWarning()) return
+    asynchttpGet("deliveryResponse", twilioRequest("Messages/${job.sid}.json"), job)
+}
+
+def deliveryResponse(resp, data) {
+    String to = mask(data.to)
+    int checks = (data.checks ?: 1) as int
+    Map m = [:]
+    if (resp.status == 200) {
+        try { m = (resp.getJson() ?: [:]) as Map } catch (ignored) {}
+    }
+    if (m.status == "delivered") {
+        logDebug "Twilio SMS to ${to} delivered"
+        twilioResult("Delivered to ${to}")
+    } else if (m.status in ["failed", "undelivered"]) {
+        String hint = m.error_code?.toString() == "30034" ? " - this Twilio number isn't registered for US texting (A2P 10DLC)" : ""
+        smsFailed(to, "${m.status}, Twilio error ${m.error_code ?: 'unknown'}${hint}")
+    } else if (checks < DELIVERY_CHECKS.size()) {
+        runIn(DELIVERY_CHECKS[checks] as Integer, "checkDelivery", [overwrite: false, data: [to: data.to, sid: data.sid, checks: checks + 1]])
     } else {
-        logDebug "Twilio SMS to ${data?.to} accepted (HTTP ${resp.status})"
-        state.lastTwilioResult = "OK to ${data?.to} at ${stamp}"
+        twilioResult("Accepted for ${to}, delivery not confirmed")
     }
 }
+
+// Final failure: also tell the notification devices, so it doesn't go unnoticed
+private void smsFailed(String to, String reason) {
+    log.error "Twilio SMS to ${to} failed (${reason})"
+    twilioResult("FAILED to ${to} (${reason})")
+    notifyDevices?.each { d ->
+        try { d.deviceNotification("${appName ?: DEFAULT_NAME}: text to ${to} failed (${reason})".toString()) }
+        catch (e) { log.warn "Notification to ${d.displayName} failed: ${e.message}" }
+    }
+}
+
+private void twilioResult(String text) { state.lastTwilioResult = "${text} (${fmtDate(new Date())})".toString() }
+
+// Twilio's own message when there is one, without full phone numbers
+private String twilioError(resp) {
+    String raw = ""
+    try { raw = resp.getErrorData()?.toString() ?: "" } catch (ignored) {}
+    try {
+        Map body = parseJson(raw) as Map
+        if (body?.message) raw = "${body.message} (Twilio error ${body.code})"
+    } catch (ignored) {}
+    if (!raw) try { raw = resp.getErrorMessage() ?: "" } catch (ignored) {}
+    return maskNumbers(raw ?: "no details")
+}
+
+private String mask(to) {
+    String s = to?.toString() ?: ""
+    return "***" + (s.length() > 4 ? s[-4..-1] : "")
+}
+private String maskNumbers(String s) { return s.replaceAll(/(?:\+|%2B)\d{3,11}(\d{4})/, '***$1') }
 
 private String twilioConfigWarning() {
     if (!useTwilio) return null
     List<String> problems = []
     if (!twilioSid?.trim()?.startsWith("AC")) problems << "Account SID should start with AC"
-    if (!twilioToken?.trim()) problems << "Auth Token is required"
+    if (!twilioToken?.trim()) problems << "API Key Secret or Auth Token is required"
+    if (twilioKeySid?.trim() && !twilioKeySid.trim().startsWith("SK")) problems << "API Key SID should start with SK"
     if (twilioMsgSvc?.trim()) {
         if (!twilioMsgSvc.trim().startsWith("MG")) problems << "Messaging Service SID should start with MG"
     } else if (!isE164(twilioFrom)) {
@@ -1056,7 +1134,7 @@ private String twilioConfigWarning() {
     }
     List<String> nums = parseNumbers(twilioTo)
     if (!nums) problems << "At least one To number is required"
-    nums.findAll { !isE164(it) }.each { problems << "To number '${it}' isn't E.164" }
+    nums.findAll { !isE164(it) }.each { problems << "To number ${mask(it)} isn't E.164 (e.g. +16175551234)" }
     return problems ? problems.join("; ") : null
 }
 
@@ -1118,7 +1196,7 @@ private String buildStatusTable() {
 
         Date batDate = d.currentState("battery")?.date
         sb << "<tr>"
-        sb << "<td ${td}><a href='/device/edit/${d.id}' target='_blank'>${d.displayName}</a></td>"
+        sb << "<td ${td}><a href='/device/edit/${d.id}' target='_blank'>${esc(d.displayName)}</a></td>"
         sb << "<td ${td}><b style='color:${color}'>${lvl == null ? '—' : "${lvl}%"}</b>${bar}</td>"
         sb << "<td ${td}>${statusHtml}</td>"
         sb << "<td ${td}>${alerts}</td>"
@@ -1140,6 +1218,11 @@ private String buildStatusTable() {
 }
 
 /* ============================== HELPERS ============================== */
+
+private String esc(s) {
+    return (s == null ? "" : s.toString()).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("\"", "&quot;").replace("'", "&#39;")
+}
 
 private void updateAppLabel(Integer lowCount = null) {
     if (lowCount == null) {
